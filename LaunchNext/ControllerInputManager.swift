@@ -1,6 +1,8 @@
 import Foundation
 import Combine
 import GameController
+import AppKit
+
 
 enum ControllerCommand {
     enum Direction {
@@ -41,7 +43,12 @@ final class ControllerInputManager: ObservableObject {
         commandSubject.eraseToAnyPublisher()
     }
 
-    private init() {}
+    private init() {
+        
+        // Always listen to scroll/swipe events regardless of controller toggle.
+        registerScrollWheelMonitor()
+        
+    }
 
     func start() {
         guard !isRunning else { return }
@@ -51,6 +58,8 @@ final class ControllerInputManager: ObservableObject {
         GCController.controllers().forEach { attachHandlers(to: $0) }
         refreshConnectedControllerNames()
         GCController.startWirelessControllerDiscovery(completionHandler: nil)
+
+        // Note: Scroll monitor is now always active (registered in init()).
     }
 
     func stop() {
@@ -69,6 +78,8 @@ final class ControllerInputManager: ObservableObject {
         directionStates.removeAll()
         refreshConnectedControllerNames()
         GCController.stopWirelessControllerDiscovery()
+
+        // Do NOT unregister scroll monitor here; it should work regardless of the toggle.
     }
 
     // MARK: - Notifications
@@ -301,4 +312,199 @@ final class ControllerInputManager: ObservableObject {
             self?.connectedControllerNames = names
         }
     }
+
+    // macOS Mouse Wheel -> ControllerCommand
+
+    private var scrollWheelMonitor: Any?
+    private struct MouseScrollState {
+        var accumX: CGFloat = 0
+        var accumY: CGFloat = 0
+        var activeHorizontal: ControllerCommand.Direction?
+        var activeVertical: ControllerCommand.Direction?
+        var stopTimer: DispatchSourceTimer?
+    }
+    private var mouseScroll = MouseScrollState()
+
+    // Sensitivity thresholds. Horizontal is primary; vertical can be mapped to horizontal for wheel users.
+    private let preciseThresholdHorizontal: CGFloat = 0.6
+    private let nonPreciseThresholdHorizontal: CGFloat = 0.8
+    private let preciseThresholdVerticalAsHorizontal: CGFloat = 0.8
+    private let nonPreciseThresholdVerticalAsHorizontal: CGFloat = 1.0
+    private let scrollStopDebounce: TimeInterval = 0.18
+
+    private func registerScrollWheelMonitor() {
+        guard scrollWheelMonitor == nil else { return }
+        scrollWheelMonitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .swipe]) { [weak self] event in
+            guard let self else { return event }
+            switch event.type {
+            case .swipe:
+                self.handleSwipe(event)
+            case .scrollWheel:
+                self.handleScrollWheel(event)
+            default:
+                break
+            }
+            // Always return the event so native scrolling/gestures still work where appropriate.
+            return event
+        }
+    }
+
+    private func unregisterScrollWheelMonitor() {
+        if let monitor = scrollWheelMonitor {
+            NSEvent.removeMonitor(monitor)
+            scrollWheelMonitor = nil
+        }
+        cancelMouseScrollStopTimer()
+        // Send stop for any lingering directions
+        if let dir = mouseScroll.activeHorizontal { emit(.stop(dir)) }
+        if let dir = mouseScroll.activeVertical { emit(.stop(dir)) }
+        mouseScroll = MouseScrollState()
+    }
+
+    // Direct handling of two-finger swipe events (page-like gestures).
+    private func handleSwipe(_ event: NSEvent) {
+        // Respond regardless of controller state, but only when app is active.
+        guard NSApp.isActive else { return }
+        // deltaX is typically -1 or 1 for swipe events
+        let dx = event.deltaX
+        let direction: ControllerCommand.Direction?
+        if dx > 0 {
+            direction = .left
+        } else if dx < 0 {
+            direction = .right
+        } else {
+            direction = nil
+        }
+        guard let dir = direction else { return }
+
+        if mouseScroll.activeHorizontal == dir {
+            emit(.moveRepeat(dir))
+        } else {
+            if let prev = mouseScroll.activeHorizontal, prev != dir {
+                emit(.stop(prev))
+            }
+            mouseScroll.activeHorizontal = dir
+            emit(.move(dir))
+        }
+        scheduleMouseScrollStopTimer()
+    }
+
+    private func handleScrollWheel(_ event: NSEvent) {
+        // Respond regardless of controller state, but only when app is active.
+        guard NSApp.isActive else { return }
+
+        // Reset accumulators at the beginning of a new gesture (if we get a begin phase)
+        if event.phase == .began {
+            mouseScroll.accumX = 0
+            mouseScroll.accumY = 0
+        }
+
+        // Gather deltas
+        let dx: CGFloat
+        let dy: CGFloat
+        let hThreshold: CGFloat
+        let vThreshold: CGFloat
+        if event.hasPreciseScrollingDeltas {
+            dx = event.scrollingDeltaX
+            dy = event.scrollingDeltaY
+            hThreshold = preciseThresholdHorizontal
+            vThreshold = preciseThresholdVerticalAsHorizontal
+        } else {
+            dx = CGFloat(event.deltaX)
+            dy = CGFloat(event.deltaY)
+            hThreshold = nonPreciseThresholdHorizontal
+            vThreshold = nonPreciseThresholdVerticalAsHorizontal
+        }
+
+        // Prefer actual horizontal movement; if none (typical mouse wheel), map vertical to horizontal.
+        let useVerticalAsHorizontal = abs(dx) < 0.01 && abs(dy) >= 0.01
+        if useVerticalAsHorizontal {
+            // Map vertical to horizontal: scroll up -> left, scroll down -> right.
+            processScroll(delta: dy, isVertical: false, threshold: vThreshold, verticalMapped: true)
+        } else {
+            processScroll(delta: dx, isVertical: false, threshold: hThreshold, verticalMapped: false)
+        }
+
+        // Stop when gesture/momentum ends (if phases are provided)
+        if event.phase == .ended || event.momentumPhase == .ended {
+            stopActiveScrollDirections()
+        } else {
+            // Debounced stop if no more events arrive shortly
+            scheduleMouseScrollStopTimer()
+        }
+    }
+
+    private func processScroll(delta: CGFloat,
+                               isVertical: Bool,
+                               threshold: CGFloat,
+                               verticalMapped: Bool = false) {
+        guard delta != 0 else { return }
+
+        if isVertical {
+            // Not used: we intentionally route vertical movement into horizontal mapping when needed.
+            return
+        } else {
+            // If we're mapping vertical->horizontal, accumulate in X so the repeat cadence is consistent.
+            mouseScroll.accumX += delta
+            let steps = Int(abs(mouseScroll.accumX) / threshold)
+            guard steps > 0 else { return }
+
+            // Determine direction:
+            // - For true horizontal: positive X -> left, negative X -> right (AppKit convention).
+            // - For mapped vertical: positive Y (scroll up) -> left, negative Y (scroll down) -> right.
+            let positiveMeansLeft = true // both cases map "positive" to left
+            let isPositive = mouseScroll.accumX > 0
+            let direction: ControllerCommand.Direction = (positiveMeansLeft == isPositive) ? .left : .right
+
+            for _ in 0..<steps {
+                if mouseScroll.activeHorizontal == direction {
+                    emit(.moveRepeat(direction))
+                } else {
+                    if let prev = mouseScroll.activeHorizontal, prev != direction {
+                        emit(.stop(prev))
+                    }
+                    mouseScroll.activeHorizontal = direction
+                    emit(.move(direction))
+                }
+            }
+            mouseScroll.accumX -= CGFloat(steps) * threshold * (mouseScroll.accumX > 0 ? 1 : -1)
+        }
+    }
+
+    private func stopActiveScrollDirections() {
+        if let dir = mouseScroll.activeHorizontal {
+            emit(.stop(dir))
+        }
+        if let dir = mouseScroll.activeVertical {
+            emit(.stop(dir))
+        }
+        mouseScroll.activeHorizontal = nil
+        mouseScroll.activeVertical = nil
+        mouseScroll.accumX = 0
+        mouseScroll.accumY = 0
+        cancelMouseScrollStopTimer()
+    }
+
+    private func scheduleMouseScrollStopTimer() {
+        cancelMouseScrollStopTimer()
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.main)
+        timer.schedule(deadline: .now() + scrollStopDebounce)
+        timer.setEventHandler { [weak self] in
+            self?.stopActiveScrollDirections()
+        }
+        mouseScroll.stopTimer = timer
+        timer.resume()
+    }
+
+    private func cancelMouseScrollStopTimer() {
+        if let t = mouseScroll.stopTimer {
+            t.cancel()
+            mouseScroll.stopTimer = nil
+        }
+    }
+
+    // No interactive-hit filtering; accept events over SwiftUI/AppKit content.
+    private func isInteractiveHit(_ event: NSEvent) -> Bool { false }
+    private func viewIsInteractive(_ view: NSView?) -> Bool { false }
+    
 }

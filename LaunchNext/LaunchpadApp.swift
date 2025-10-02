@@ -42,6 +42,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSGestureR
     
     func applicationDidFinishLaunching(_ notification: Notification) {
         Self.shared = self
+
+        // Force-initialize ControllerInputManager so the macOS scroll/swipe monitor
+        // registers regardless of the "Game Controller" toggle.
+        _ = ControllerInputManager.shared
+
         appStore.syncGlobalHotKeyRegistration()
 
         SoundManager.shared.bind(appStore: appStore)
